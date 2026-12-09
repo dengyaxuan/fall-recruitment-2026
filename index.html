@@ -589,6 +589,22 @@ let favCompanies = [];
 let customJobs = [];  // 手动新增的"未开始"岗位
 const scrollPositions = { jobs: 0, fav: 0, summary: 0, resume: 0, deadline: 0, custom: 0 };
 
+// ── 本地存储安全包装 ──
+// 无痕模式 / 禁用网站数据 / 存储配额满 / file:// 限制时，localStorage 的
+// getItem/setItem/removeItem 都可能直接抛异常。若不做保护，setStatus() 会在
+// saveStatuses() 处中断，导致 refreshAll() 不执行，所有状态按钮"点了没反应"。
+// 这里统一降级为内存态：存储不可用也能正常标记，只是本次会话不持久化。
+function lsSafe(fn, fallback) { try { return fn(); } catch (e) { return fallback; } }
+function lsGet(k) { return lsSafe(() => localStorage.getItem(k), null); }
+function lsSet(k, v) { return lsSafe(() => { localStorage.setItem(k, v); return true; }, false); }
+function lsRemove(k) { return lsSafe(() => { localStorage.removeItem(k); return true; }, false); }
+let storageWarned = false;
+function warnStorage() {
+  if (storageWarned) return;
+  storageWarned = true;
+  console.warn("本地存储不可用，本次标记仅在当前页面有效（不持久化）");
+}
+
 // ── 云同步（Firebase Realtime Database，国内可直连，原生支持CORS）──
 const FB_DB = "https://webuse-e270d-default-rtdb.asia-southeast1.firebasedatabase.app";
 const FB_KEY = "9b18035e2e9584d0fb42fd04";  // 密钥路径，等价于访问密码
@@ -597,7 +613,7 @@ let syncTimer = null;
 let syncStatus = "local";
 
 function getLocalEditTime() {
-  return parseInt(localStorage.getItem("last_edit_t") || "0", 10);
+  return parseInt(lsGet("last_edit_t") || "0", 10);
 }
 
 function getSyncIdFromURL() {
@@ -606,7 +622,7 @@ function getSyncIdFromURL() {
 }
 
 function clearSyncFromURL() {
-  localStorage.removeItem("sync_blob_id");
+  lsRemove("sync_blob_id");
   const url = new URL(location.href);
   url.searchParams.delete("sync");
   history.replaceState(null, "", url.toString());
@@ -652,7 +668,7 @@ async function cloudSave(retry = true) {
     });
     if (!res.ok) throw new Error("save failed: " + res.status);
     const sent = JSON.parse(payload);
-    localStorage.setItem("last_edit_t", String(sent.t));
+    lsSet("last_edit_t", String(sent.t));
     lastSyncTime = new Date();
     syncStatus = "synced"; updateSyncUI();
   } catch (e) {
@@ -677,10 +693,10 @@ async function cloudLoad() {
         statuses = data.s;
         if (data.f) favCompanies = data.f;
         if (Array.isArray(data.c)) customJobs = data.c;
-        localStorage.setItem("job_statuses", JSON.stringify(statuses));
-        localStorage.setItem("fav_companies", JSON.stringify(favCompanies));
-        localStorage.setItem("custom_jobs", JSON.stringify(customJobs));
-        localStorage.setItem("last_edit_t", String(data.t || Date.now()));
+        lsSet("job_statuses", JSON.stringify(statuses));
+        lsSet("fav_companies", JSON.stringify(favCompanies));
+        lsSet("custom_jobs", JSON.stringify(customJobs));
+        lsSet("last_edit_t", String(data.t || Date.now()));
         refreshAll();
       } else {
         // 本地更新，把本地推上云
@@ -698,7 +714,7 @@ async function cloudLoad() {
 }
 
 function debouncedCloudSave() {
-  localStorage.setItem("last_edit_t", String(Date.now()));
+  lsSet("last_edit_t", String(Date.now()));
   if (syncTimer) clearTimeout(syncTimer);
   syncTimer = setTimeout(cloudSave, 2000);
 }
@@ -763,13 +779,22 @@ function importData(file) {
 }
 
 function loadStatuses() {
-  try { statuses = JSON.parse(localStorage.getItem("job_statuses") || "{}"); } catch { statuses = {}; }
-  try { favCompanies = JSON.parse(localStorage.getItem("fav_companies") || "[]"); } catch { favCompanies = []; }
-  try { customJobs = JSON.parse(localStorage.getItem("custom_jobs") || "[]"); } catch { customJobs = []; }
+  try { statuses = JSON.parse(lsGet("job_statuses") || "{}") || {}; } catch { statuses = {}; }
+  try { favCompanies = JSON.parse(lsGet("fav_companies") || "[]") || []; } catch { favCompanies = []; }
+  try { customJobs = JSON.parse(lsGet("custom_jobs") || "[]") || []; } catch { customJobs = []; }
 }
-function saveStatuses() { localStorage.setItem("job_statuses", JSON.stringify(statuses)); debouncedCloudSave(); }
-function saveFav() { localStorage.setItem("fav_companies", JSON.stringify(favCompanies)); debouncedCloudSave(); }
-function saveCustomJobs() { localStorage.setItem("custom_jobs", JSON.stringify(customJobs)); debouncedCloudSave(); }
+function saveStatuses() {
+  if (!lsSet("job_statuses", JSON.stringify(statuses))) warnStorage();
+  debouncedCloudSave();
+}
+function saveFav() {
+  if (!lsSet("fav_companies", JSON.stringify(favCompanies))) warnStorage();
+  debouncedCloudSave();
+}
+function saveCustomJobs() {
+  if (!lsSet("custom_jobs", JSON.stringify(customJobs))) warnStorage();
+  debouncedCloudSave();
+}
 
 // ── 工具 ──
 const jobMap = {};
@@ -1299,14 +1324,16 @@ function toggleFavBtn(el) {
   const idx = favCompanies.indexOf(c);
   if (idx >= 0) favCompanies.splice(idx, 1);
   else favCompanies.push(c);
-  saveFav();
-  refreshAll();
+  try { saveFav(); }
+  catch (e) { console.warn("保存收藏失败，界面仍会更新:", e && e.message); warnStorage(); }
+  finally { refreshAll(); }
 }
 function unfavCompany(c) {
   const idx = favCompanies.indexOf(c);
   if (idx >= 0) favCompanies.splice(idx, 1);
-  saveFav();
-  refreshAll();
+  try { saveFav(); }
+  catch (e) { console.warn("保存收藏失败，界面仍会更新:", e && e.message); warnStorage(); }
+  finally { refreshAll(); }
 }
 
 // ── 折叠 ──
@@ -1493,8 +1520,9 @@ function renderFav() {
 function setStatus(jobId, status) {
   if (status === null) delete statuses[jobId];
   else statuses[jobId] = status;
-  saveStatuses();
-  refreshAll();
+  try { saveStatuses(); }
+  catch (e) { console.warn("保存标记失败，界面仍会更新:", e && e.message); warnStorage(); }
+  finally { refreshAll(); }   // 无论存储是否可用，界面一定重绘
 }
 
 function showDetail(jobId) {
@@ -1622,19 +1650,16 @@ function addCustomJob() {
     note: note,
     createdAt: new Date().toLocaleDateString("zh-CN"),
   });
-  saveCustomJobs();
-  closeModal();
-  renderSummary();
-  updateCounts();
+  try { saveCustomJobs(); } catch (e) { console.warn("保存失败:", e && e.message); warnStorage(); }
+  finally { closeModal(); renderSummary(); updateCounts(); }
 }
 function deleteCustomJob(id) {
   const j = customJobs.find(x => x.id === id);
   if (!j) return;
   if (!confirm(`确定删除「${j.company}」这条记录吗？\n删除后无法恢复。`)) return;
   customJobs = customJobs.filter(x => x.id !== id);
-  saveCustomJobs();
-  renderSummary();
-  updateCounts();
+  try { saveCustomJobs(); } catch (e) { console.warn("保存失败:", e && e.message); warnStorage(); }
+  finally { renderSummary(); updateCounts(); }
 }
 function renderSummary() {
   const addBtn = document.getElementById("sum-add-btn");
