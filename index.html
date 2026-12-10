@@ -1780,6 +1780,9 @@ function refreshAll() {
   if (state.section === "fav") renderFav();
   if (state.section === "summary") renderSummary();
   if (state.section === "deadline") renderDeadline(false);
+  // 定制界面也必须重绘（12/10 修复：此前漏掉此分支，定制页状态按钮点了没反应）。
+  // false = 沿用当前这批 czLastPicked，只刷新按钮状态，不重新抽取 15 条。
+  if (state.section === "custom") renderCustom(false);
 }
 
 // ── 简历管理（IndexedDB）──
